@@ -1,26 +1,12 @@
 {
   description = "ts1p — a setec-wire-compatible secrets server backed by 1Password";
 
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
-    flake-checks.url = "github:kradalby/flake-checks";
-    flake-checks.inputs.nixpkgs.follows = "nixpkgs";
-    flake-checks.inputs.flake-utils.follows = "flake-utils";
-    # Deliberately not following our nixpkgs: headscale builds against the
-    # toolchain its own lock pins.
-    headscale.url = "github:juanfont/headscale";
-  };
-
+  # Inputs are tack pins (.tack/pins.toml); `tack update` moves them.
   outputs =
-    {
-      self,
-      nixpkgs,
-      flake-utils,
-      flake-checks,
-      headscale,
-    }:
+    { self, ... }@args:
     let
+      inputs = (import ./.tack) { overrides = args.tackOverrides or { }; };
+      inherit (inputs) nixpkgs flake-utils kranix;
       hashes = builtins.fromJSON (builtins.readFile ./flakehashes.json);
     in
     {
@@ -63,7 +49,7 @@
           inherit system;
           config.allowUnfreePredicate = p: (nixpkgs.lib.getName p) == "1password-cli";
         };
-        fc = flake-checks.lib;
+        kn = kranix.lib;
         common = {
           inherit pkgs;
           root = ./.;
@@ -77,7 +63,7 @@
         # Grafana Foundation SDK's dependencies stay out of the ts1p server build.
         # It emits the ts1p Grafana dashboard as a bare JSON model on stdout.
         dashboard =
-          (fc.goBuild (
+          (kn.goBuild (
             common
             // {
               pname = "ts1p-dashboard";
@@ -98,12 +84,12 @@
       in
       {
         packages = {
-          default = (fc.goBuild common).overrideAttrs (_: {
+          default = (kn.goBuild common).overrideAttrs (_: {
             meta.mainProgram = "ts1p";
           });
           inherit dashboard grafanaDashboards;
         };
-        formatter = fc.formatter common;
+        formatter = kn.formatter common;
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.go_latest
@@ -112,7 +98,7 @@
             pkgs.gofumpt
             # The treefmt wrapper, configured identically to the formatting check
             # (gofumpt + goimports -local + nixfmt). Run `treefmt` or `nix fmt`.
-            (fc.formatter common)
+            (kn.formatter common)
             pkgs.prek
             # Not a flake check: it fetches the live vulnerability database.
             pkgs.govulncheck
@@ -121,10 +107,10 @@
           ];
         };
         checks = {
-          build = fc.goBuild common;
-          gotest = fc.goTest (common // { goRace = true; });
-          golangci-lint = fc.goLint common;
-          formatting = fc.goFormat common;
+          build = kn.goBuild common;
+          gotest = kn.goTest (common // { goRace = true; });
+          golangci-lint = kn.goLint common;
+          formatting = kn.goFormat common;
           # Generating the dashboard JSON is its own validation (Build() fails on
           # a bad panel), so building it in CI keeps the artifact honest.
           inherit grafanaDashboards;
@@ -141,11 +127,8 @@
               ;
           };
           e2e = import ./e2e.nix {
-            inherit
-              pkgs
-              self
-              headscale
-              ;
+            inherit pkgs self;
+            inherit (inputs) headscale;
           };
         };
       }
