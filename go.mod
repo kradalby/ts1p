@@ -1,6 +1,6 @@
 module github.com/kradalby/ts1p
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/1password/onepassword-sdk-go v0.4.1
