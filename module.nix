@@ -5,7 +5,7 @@
 #     vault = "ts1p";
 #     environmentFile = config.age.secrets.ts1p-op-token.path; # OP_SERVICE_ACCOUNT_TOKEN=...
 #   };
-self:
+callApp:
 {
   config,
   lib,
@@ -31,8 +31,9 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "ts1p flake package";
+      # Same derivation as the overlay's on these pkgs, so it builds once.
+      default = callApp pkgs;
+      defaultText = lib.literalMD "ts1p built with the flake's pinned Go on the system's `pkgs`";
       description = "The ts1p package to run.";
     };
 

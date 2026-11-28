@@ -1,47 +1,48 @@
 {
   description = "ts1p — a setec-wire-compatible secrets server backed by 1Password";
 
-  # Inputs are tack pins (.tack/pins.toml); `tack update` moves them.
+  # Inputs are tack pins (.tack/pins.toml); `tack update` moves them. These
+  # placeholders only let a plain flake `follows` them (manic-systems/tack#260).
+  inputs = {
+    empty = {
+      url = "file+https://raw.githubusercontent.com/NixOS/nixpkgs/619c39f6eac5d1ed6b8f073a9414baf7034b2356/nixos/tests/empty-file";
+      flake = false;
+    };
+    nixpkgs.follows = "empty";
+    go.follows = "empty";
+    flake-utils.follows = "empty";
+  };
+
   outputs =
     { self, ... }@args:
     let
-      inputs = (import ./.tack) { overrides = args.tackOverrides or { }; };
+      inputs = (import ./.tack) {
+        overrides = args.tackOverrides or { };
+        flakeInputs = args;
+      };
       inherit (inputs) nixpkgs flake-utils kranix;
-      hashes = builtins.fromJSON (builtins.readFile ./flakehashes.json);
+      kn = kranix.lib;
+      callApp = pkgs: kn.callGoApp pkgs inputs.go ./package.nix { };
+      common = pkgs: {
+        inherit pkgs;
+        root = ./.;
+        pname = "ts1p";
+        inherit (callApp pkgs) vendorHash;
+        # go.dev's newest Go; nixpkgs lags it.
+        goSource = inputs.go;
+        package = callApp pkgs;
+      };
     in
     {
-      overlays.default = _final: prev: {
-        ts1p = self.packages.${prev.stdenv.hostPlatform.system}.default;
-      };
-      nixosModules.default = import ./module.nix self;
+      overlays.default = final: _prev: { ts1p = callApp final; };
+      nixosModules.default = import ./module.nix callApp;
     }
     # eachDefaultSystem still lists x86_64-darwin, which nixpkgs 26.11 dropped:
     # evaluating any output for it throws.
     // flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
       system:
       let
-        # Bare `pkgs.go` and `pkgs.buildGoModule` still track the previous Go
-        # release in nixpkgs-unstable, so the latest attributes are named
-        # explicitly: ts1p follows the newest Go, not whatever nixpkgs
-        # defaults to. The Go dev tools are rebuilt against it as well —
-        # goimports ships wrapped with a `go` on PATH, and if that `go` is
-        # older than the go.mod directive, GOTOOLCHAIN=auto tries to fetch a
-        # toolchain from inside the network-less treefmt sandbox. golangci-lint
-        # and gopls already track the latest Go upstream, so they need no
-        # override.
-        goLatestOverlay = _final: prev: {
-          gotools = prev.gotools.override {
-            buildGoModule = prev.buildGoLatestModule;
-            go = prev.go_latest;
-          };
-          gofumpt = prev.gofumpt.override {
-            buildGoModule = prev.buildGoLatestModule;
-          };
-        };
-        pkgs = import nixpkgs {
-          inherit system;
-          overlays = [ goLatestOverlay ];
-        };
+        pkgs = nixpkgs.legacyPackages.${system};
         # Scoped unfree import for the one unfree tool in the dev shell (op),
         # so the shell evaluates purely — locally and on garnix — without a
         # blanket NIXPKGS_ALLOW_UNFREE.
@@ -49,30 +50,18 @@
           inherit system;
           config.allowUnfreePredicate = p: (nixpkgs.lib.getName p) == "1password-cli";
         };
-        kn = kranix.lib;
-        common = {
-          inherit pkgs;
-          root = ./.;
-          pname = "ts1p";
-          version = "0.1.0";
-          vendorHash = hashes.vendorHash;
-          goPkg = pkgs.go_latest;
-          subPackages = [ "cmd/ts1p" ];
-        };
+        common' = common pkgs;
+        tools = kn.goDevTools common';
         # The dashboard generator is a separate binary (cmd/dashboard) so the
         # Grafana Foundation SDK's dependencies stay out of the ts1p server build.
         # It emits the ts1p Grafana dashboard as a bare JSON model on stdout.
-        dashboard =
-          (kn.goBuild (
-            common
-            // {
-              pname = "ts1p-dashboard";
-              subPackages = [ "cmd/dashboard" ];
-            }
-          )).overrideAttrs
-            (_: {
-              meta.mainProgram = "dashboard";
-            });
+        dashboard = common'.package.overrideAttrs (o: {
+          pname = "ts1p-dashboard";
+          subPackages = [ "cmd/dashboard" ];
+          meta = o.meta // {
+            mainProgram = "dashboard";
+          };
+        });
 
         # Runs the generator and captures only the dashboard JSON, so a Nix
         # consumer can provision it directly. Build() schema-validates, so a
@@ -84,33 +73,36 @@
       in
       {
         packages = {
-          default = (kn.goBuild common).overrideAttrs (_: {
-            meta.mainProgram = "ts1p";
-          });
+          default = common'.package;
           inherit dashboard grafanaDashboards;
         };
-        formatter = kn.formatter common;
+        formatter = kn.formatter common';
         devShells.default = pkgs.mkShell {
           packages = [
-            pkgs.go_latest
-            pkgs.gopls
-            pkgs.golangci-lint
-            pkgs.gofumpt
+            tools.go
+            tools.gopls
+            tools.golangci-lint
+            tools.gofumpt
             # The treefmt wrapper, configured identically to the formatting check
             # (gofumpt + goimports -local + nixfmt). Run `treefmt` or `nix fmt`.
-            (kn.formatter common)
+            (kn.formatter common')
             pkgs.prek
             # Not a flake check: it fetches the live vulnerability database.
-            pkgs.govulncheck
+            tools.govulncheck
             pkgs.gnumake
             pkgsUnfree._1password-cli
           ];
+          shellHook = ''
+            # Never fetch a toolchain: a go.mod ahead of the pinned Go must be a
+            # loud error, not a silent download from go.dev outside the store.
+            export GOTOOLCHAIN=local
+          '';
         };
         checks = {
-          build = kn.goBuild common;
-          gotest = kn.goTest (common // { goRace = true; });
-          golangci-lint = kn.goLint common;
-          formatting = kn.goFormat common;
+          build = common'.package;
+          gotest = kn.goTest (common' // { goRace = true; });
+          golangci-lint = kn.goLint common';
+          formatting = kn.goFormat common';
           # Generating the dashboard JSON is its own validation (Build() fails on
           # a bad panel), so building it in CI keeps the artifact honest.
           inherit grafanaDashboards;
