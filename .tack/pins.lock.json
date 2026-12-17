@@ -3,7 +3,7 @@
     "flake-utils": "github:numtide/flake-utils",
     "go": "https://go.dev/dl/go{version}.src.tar.gz",
     "headscale": "github:juanfont/headscale",
-    "kranix": "github:kradalby/kranix",
+    "kranix": "github:kradalby/kranix/prometheus-rules",
     "nixpkgs": "github:NixOS/nixpkgs/nixpkgs-unstable"
   },
   "flake-utils": {
@@ -36,9 +36,9 @@
     "type": "github",
     "owner": "kradalby",
     "repo": "kranix",
-    "rev": "4bfd853cabe7d0b0c005183ebca7938891b25b42",
-    "narHash": "sha256-bIQ86tfVOfrjrgJl87QAaFL2J0FemQLMH/aFY2X+PiE=",
-    "lastModified": 1796115982,
+    "rev": "1b71d0267055f4e77c3fe3ff6a3f1fb7245b6145",
+    "narHash": "sha256-J2O3CZBgB6t1zbhrDLnifS/OICEoR+c5mEryAqFJNlk=",
+    "lastModified": 1797513920,
     "public": true
   },
   "nixpkgs": {

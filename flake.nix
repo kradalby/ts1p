@@ -36,6 +36,16 @@
     {
       overlays.default = final: _prev: { ts1p = callApp final; };
       nixosModules.default = import ./module.nix callApp;
+
+      # The alert rules for one fleet: a rules file for services.prometheus.ruleFiles.
+      # job is the fleet's scrape job for ts1p; every selector carries it.
+      lib.prometheusRules =
+        { pkgs, job }:
+        pkgs.runCommand "ts1p.rules.yaml" { } ''
+          ${
+            self.packages.${pkgs.stdenv.hostPlatform.system}.dashboard
+          }/bin/dashboard -alerts ${pkgs.lib.escapeShellArg job} > $out
+        '';
     }
     # eachDefaultSystem still lists x86_64-darwin, which nixpkgs 26.11 dropped:
     # evaluating any output for it throws.
@@ -103,6 +113,21 @@
           gotest = kn.goTest (common' // { goRace = true; });
           golangci-lint = kn.goLint common';
           formatting = kn.goFormat common';
+          # promtool check + test, and no alert without a test.
+          prometheus-rules = kn.prometheusRules {
+            inherit pkgs;
+            name = "ts1p";
+            src = pkgs.runCommand "ts1p-alerts" { } ''
+              mkdir $out
+              cp ${
+                self.lib.prometheusRules {
+                  inherit pkgs;
+                  job = "ts1p";
+                }
+              } $out/ts1p.rules.yaml
+              cp ${./cmd/dashboard/alerts.test.yaml} $out/tests.yaml
+            '';
+          };
           # Generating the dashboard JSON is its own validation (Build() fails on
           # a bad panel), so building it in CI keeps the artifact honest.
           inherit grafanaDashboards;
