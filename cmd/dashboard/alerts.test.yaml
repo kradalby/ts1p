@@ -1,0 +1,86 @@
+# promtool tests for `dashboard -alerts ts1p`; the flake check writes that to
+# ts1p.rules.yaml beside this file.
+rule_files:
+  - ts1p.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: one auth failure pages after 5m and clears 30m after failures stop
+    interval: 1m
+    input_series:
+      - series: 'ts1p_op_auth_failed_total{instance="ts1p:80", job="ts1p"}'
+        values: "0x10 1x80"
+      - series: 'process_start_time_seconds{instance="ts1p:80", job="ts1p"}'
+        values: "0x90"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: ts1p:80
+              job: ts1p
+            exp_annotations:
+              summary: ts1p (setec) 1Password authentication is failing
+              description: The secrets server cannot authenticate to 1Password; secret warms will fail once the cache drains.
+      - eval_time: 80m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts: []
+  - name: a failure before the first scrape after a restart still pages
+    interval: 1m
+    input_series:
+      - series: 'ts1p_op_auth_failed_total{instance="ts1p:80", job="ts1p"}'
+        values: "1x20"
+      - series: 'process_start_time_seconds{instance="ts1p:80", job="ts1p"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: ts1p:80
+              job: ts1p
+            exp_annotations:
+              summary: ts1p (setec) 1Password authentication is failing
+              description: The secrets server cannot authenticate to 1Password; secret warms will fail once the cache drains.
+  - name: a scrape gap does not make an old failure look new
+    interval: 1m
+    input_series:
+      - series: 'ts1p_op_auth_failed_total{instance="ts1p:80", job="ts1p"}'
+        values: "1x60 _x20 1x60"
+      - series: 'process_start_time_seconds{instance="ts1p:80", job="ts1p"}'
+        values: "-90000x60 _x20 -90000x60"
+    alert_rule_test:
+      - eval_time: 105m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts: []
+  - name: a restart that fails again keeps the old process's 1
+    interval: 1m
+    input_series:
+      - series: 'ts1p_op_auth_failed_total{instance="ts1p:80", job="ts1p"}'
+        values: "1x120"
+      - series: 'process_start_time_seconds{instance="ts1p:80", job="ts1p"}'
+        values: "-90000x60 3660x60"
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: ts1p:80
+              job: ts1p
+            exp_annotations:
+              summary: ts1p (setec) 1Password authentication is failing
+              description: The secrets server cannot authenticate to 1Password; secret warms will fail once the cache drains.
+      - eval_time: 95m
+        alertname: Ts1pOpAuthFailed
+        exp_alerts: []

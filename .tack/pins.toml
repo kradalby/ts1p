@@ -21,7 +21,7 @@ url = "gh:NixOS/nixpkgs/nixpkgs-unstable"
 url = "gh:numtide/flake-utils"
 
 [inputs.kranix]
-url = "kra:kranix"
+url = "kra:kranix/prometheus-rules"
 
 # go.dev's newest release; nixpkgs lags it.
 [inputs.go]
