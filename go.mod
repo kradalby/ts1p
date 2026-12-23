@@ -8,7 +8,7 @@ require (
 	github.com/cenkalti/backoff/v5 v5.0.3
 	github.com/grafana/grafana-foundation-sdk/go v0.0.20
 	github.com/hashicorp/golang-lru/v2 v2.0.7
-	github.com/kradalby/kra/promrules v0.0.0-20261217151002-3904b5f1daa8
+	github.com/kradalby/kra/promrules v0.0.0-20261223145250-2a12786bd3aa
 	github.com/mdlayher/sdnotify v1.0.0
 	github.com/peterbourgon/ff/v4 v4.0.0-beta.1
 	github.com/pires/go-proxyproto v0.15.0
