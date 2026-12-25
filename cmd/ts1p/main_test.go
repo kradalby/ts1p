@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -53,6 +55,67 @@ func TestChooseServeMode(t *testing.T) {
 	require.Equal(t, modeDev, chooseServeMode(true, "secrets"), "dev wins over service")
 	require.Equal(t, modeService, chooseServeMode(false, "secrets"))
 	require.Equal(t, modeTLS, chooseServeMode(false, ""))
+}
+
+// failingListener stands in for a tsnet listener that dies on its own.
+type failingListener struct {
+	net.Listener
+
+	err error
+}
+
+func (l failingListener) Accept() (net.Conn, error) { return nil, l.err }
+
+func TestServeAll(t *testing.T) {
+	listen := func(t *testing.T) net.Listener {
+		t.Helper()
+
+		var lc net.ListenConfig
+
+		l, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+
+		return l
+	}
+	get := func(ctx context.Context, l net.Listener) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+l.Addr().String(), nil)
+		if err != nil {
+			return err
+		}
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+
+		return resp.Body.Close()
+	}
+
+	t.Run("serves_every_listener_until_shutdown", func(t *testing.T) {
+		a, b := listen(t), listen(t)
+		hs := httpServer(http.NotFoundHandler())
+		done := make(chan error, 1)
+
+		go func() { done <- serveAll(hs, a, b) }()
+
+		require.NoError(t, get(t.Context(), a))
+		require.NoError(t, get(t.Context(), b))
+
+		require.NoError(t, hs.Shutdown(t.Context()))
+		require.NoError(t, <-done)
+		require.Error(t, get(t.Context(), a))
+		require.Error(t, get(t.Context(), b))
+	})
+
+	// Half a server must not look alive to systemd.
+	t.Run("one_dead_listener_stops_all", func(t *testing.T) {
+		errDead := errors.New("listener died")
+		good := listen(t)
+
+		err := serveAll(httpServer(http.NotFoundHandler()), good, failingListener{listen(t), errDead})
+		require.ErrorIs(t, err, errDead)
+		require.Error(t, get(t.Context(), good))
+	})
 }
 
 // The production config errors are the first thing a new deployment hits; they
