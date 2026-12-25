@@ -86,7 +86,7 @@ feature). A grant is a list of rules, each an action list plus a secret pattern
 "grants": [
   {
     "src": ["group:writers"],
-    "dst": ["tag:ts1p"], // or the service, for HA: ["svc:secrets"]
+    "dst": ["tag:ts1p"],
     "app": {
       "tailscale.com/cap/secrets": [
         { "action": ["get", "info", "put", "create-version", "activate", "delete"],
@@ -158,9 +158,20 @@ Each instance caches independently with no cross-instance invalidation, so you
 are at the mercy of 1Password's consistency. A write on one instance appears on
 another only after its cache expires, and two instances writing the same secret
 at once are last-writer-wins. Route automated writes through one instance.
-Service mode needs a tagged auth key, a control-plane auto-approver for that tag,
-and grants whose `dst` names the service (`svc:secrets`). It is off by default
-and new in this release, not yet covered by the VM e2e test.
+
+Every instance also serves its own FQDN. After you rotate a secret, flush each one:
+
+```sh
+curl -X POST -H "Sec-X-Tailscale-No-Browsers: setec" https://<instance>.your-tailnet.ts.net/debug/flush-cache
+```
+
+The same address serves `/healthz` and `/metrics`, so you can watch the standby.
+
+Service mode needs a tagged auth key and a control-plane auto-approver for that
+tag. The grants must have the instances' tag as `dst`: ts1p reads a caller's
+capabilities against the node, not the service, so a grant to `svc:secrets` alone
+gives access to nothing. Give the service the same tag and one grant covers both.
+Service mode is off by default and not covered by the VM e2e test.
 
 ## Security
 
