@@ -150,7 +150,7 @@ ts1p is stateless; 1Password is the store. Run it on several hosts with the same
 any one host without losing the tailnet name:
 
 ```sh
-ts1p --vault ts1p --state-dir /var/lib/ts1p --service secrets
+ts1p --hostname secrets-a --vault ts1p --state-dir /var/lib/ts1p --service secrets
 setec -s https://secrets.your-tailnet.ts.net get my/secret
 ```
 
@@ -162,15 +162,22 @@ at once are last-writer-wins. Route automated writes through one instance.
 Every instance also serves its own FQDN. After you rotate a secret, flush each one:
 
 ```sh
-curl -X POST -H "Sec-X-Tailscale-No-Browsers: setec" https://<instance>.your-tailnet.ts.net/debug/flush-cache
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H "Sec-X-Tailscale-No-Browsers: setec" \
+  "https://secrets-a.your-tailnet.ts.net/debug/flush-cache"
 ```
+
+Only 204 means flushed. 202 means a flush ran less than a minute ago and this one
+did nothing: retry. 403 means you lack the `delete` grant on `*`. A flush can
+trigger an `--op-max-age` restart, so read a secret from one instance before you
+flush the next.
 
 The same address serves `/healthz` and `/metrics`, so you can watch the standby.
 
 Service mode needs a tagged auth key and a control-plane auto-approver for that
 tag. The grants must have the instances' tag as `dst`: ts1p reads a caller's
 capabilities against the node, not the service, so a grant to `svc:secrets` alone
-gives access to nothing. Give the service the same tag and one grant covers both.
+gives access to nothing. Name both the tag and `svc:secrets` in `dst`: the tag for
+the capabilities, the service for the network path.
 Service mode is off by default and not covered by the VM e2e test.
 
 ## Security

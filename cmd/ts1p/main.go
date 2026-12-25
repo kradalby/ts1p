@@ -540,7 +540,7 @@ func serveService(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *
 
 	err = serveAll(hs, pln, nodeLn)
 	if err != nil {
-		return fmt.Errorf("serving Tailscale Service: %w", err)
+		return fmt.Errorf("serving HTTPS: %w", err)
 	}
 
 	<-done
