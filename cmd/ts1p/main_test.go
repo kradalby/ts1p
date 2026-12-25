@@ -57,14 +57,18 @@ func TestChooseServeMode(t *testing.T) {
 	require.Equal(t, modeTLS, chooseServeMode(false, ""))
 }
 
-// failingListener stands in for a tsnet listener that dies on its own.
+// failingListener stands in for a tsnet listener that dies when fail closes.
 type failingListener struct {
 	net.Listener
 
-	err error
+	fail <-chan struct{}
+	err  error
 }
 
-func (l failingListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l failingListener) Accept() (net.Conn, error) {
+	<-l.fail
+	return nil, l.err
+}
 
 func TestServeAll(t *testing.T) {
 	listen := func(t *testing.T) net.Listener {
@@ -111,9 +115,16 @@ func TestServeAll(t *testing.T) {
 	t.Run("one_dead_listener_stops_all", func(t *testing.T) {
 		errDead := errors.New("listener died")
 		good := listen(t)
+		fail := make(chan struct{})
+		done := make(chan error, 1)
 
-		err := serveAll(httpServer(http.NotFoundHandler()), good, failingListener{listen(t), errDead})
-		require.ErrorIs(t, err, errDead)
+		go func() {
+			done <- serveAll(httpServer(http.NotFoundHandler()), good, failingListener{listen(t), fail, errDead})
+		}()
+
+		require.NoError(t, get(t.Context(), good))
+		close(fail)
+		require.ErrorIs(t, <-done, errDead)
 		require.Error(t, get(t.Context(), good))
 	})
 }
