@@ -168,8 +168,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H "Sec-X-Tailscale-No-Browser
 
 Only 204 means flushed. 202 means a flush ran less than a minute ago and this one
 did nothing: retry. 403 means you lack the `delete` grant on `*`. A flush can
-trigger an `--op-max-age` restart, so read a secret from one instance before you
-flush the next.
+trigger an `--op-max-age` restart, so do one instance at a time: flush it, wait a
+minute, read the rotated secret from its own name, then go to the next.
 
 The same address serves `/healthz` and `/metrics`, so you can watch the standby.
 
