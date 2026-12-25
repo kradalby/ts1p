@@ -34,6 +34,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tailscale/setec/audit"
+	"golang.org/x/sync/errgroup"
 	"tailscale.com/envknob"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
@@ -112,7 +113,7 @@ func newCommand(log *slog.Logger, lvl *slog.LevelVar) *ff.Command {
 		cacheWarm:       fs.BoolLongDefault("cache-warm", true, "keep the 1Password read cache warm in the background so cold reads never hit the request path"),
 		// TODO(kradalby): remove with the 1Password WASM-core workaround (kradalby/ts1p#2).
 		opMaxAge:  fs.DurationLong("op-max-age", 0, "recycle (exit for a clean systemd restart) once the 1Password WASM core has been alive this long; 0 disables, minimum 10m (see kradalby/ts1p#2)"),
-		service:   fs.StringLong("service", "", "advertise as a Tailscale Service (e.g. \"secrets\") instead of the node FQDN, so several instances form one HA front door; requires a tagged auth key. Empty serves the node FQDN"),
+		service:   fs.StringLong("service", "", "advertise as a Tailscale Service (e.g. \"secrets\") besides the node FQDN, so several instances form one HA front door; requires a tagged auth key. Empty serves the node FQDN"),
 		logLevel:  fs.StringLong("log-level", "info", "log level: debug, info, warn or error; debug also surfaces tsnet's verbose backend logs"),
 		debugAddr: fs.StringLong("debug-addr", "127.0.0.1:9090", "loopback address for the full debug listener (pprof, statsviz, /metrics); empty disables it. Keep it on loopback: it exposes pprof, which the tailnet deliberately does not"),
 		dev:       fs.BoolLong("dev", "use an in-memory backend and serve plain HTTP over the tailnet; for testing only: secrets are lost on restart and /debug is unauthenticated"),
@@ -487,7 +488,10 @@ func serveDev(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *http
 // serveService serves the API as a Tailscale Service: the node advertises svc
 // and the control plane routes the service's VIP/FQDN to any active backer, so
 // several stateless instances form one HA front door (secrets.<tailnet>). The
-// node must have a tagged identity. Clients reach the service FQDN, not the node.
+// node must have a tagged identity.
+//
+// The node's own FQDN serves the same API, so a standby can be scraped, probed
+// and flushed while the service routes everyone to another instance.
 //
 // The service is a TCP-mode listener with in-tailscaled TLS termination and a
 // PROXY protocol header, NOT ServiceModeHTTP: the HTTP mode reverse-proxies
@@ -497,6 +501,11 @@ func serveDev(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *http
 // address, the go-proxyproto listener rewrites RemoteAddr from it, and WhoIs
 // works exactly as on the node's own listener.
 func serveService(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *http.ServeMux, svc string) error {
+	nodeLn, err := ts.ListenTLS("tcp", ":443")
+	if err != nil {
+		return fmt.Errorf("creating TLS listener: %w", err)
+	}
+
 	ln, err := ts.ListenService(svc, tsnet.ServiceModeTCP{
 		Port:                 443,
 		TerminateTLS:         true,
@@ -529,14 +538,35 @@ func serveService(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *
 	log.Info("ts1p serving Tailscale Service", "service", svc, "fqdn", ln.FQDN)
 	sdReady(log)
 
-	err = hs.Serve(pln)
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = serveAll(hs, pln, nodeLn)
+	if err != nil {
 		return fmt.Errorf("serving Tailscale Service: %w", err)
 	}
 
 	<-done
 
 	return nil
+}
+
+// serveAll serves hs on every listener until it is shut down. A listener that
+// fails takes the others down, so the process exits instead of half-serving.
+func serveAll(hs *http.Server, lns ...net.Listener) error {
+	var g errgroup.Group
+
+	for _, ln := range lns {
+		g.Go(func() error {
+			err := hs.Serve(ln)
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+
+			_ = hs.Close()
+
+			return err
+		})
+	}
+
+	return g.Wait()
 }
 
 // serveTLS serves the API over the tailnet TLS certificate on :443, with :80

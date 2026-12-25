@@ -93,7 +93,7 @@ in
       default = "";
       example = "secrets";
       description = ''
-        Advertise as a Tailscale Service of this name instead of serving the node
+        Advertise as a Tailscale Service of this name besides serving the node
         FQDN, so several stateless instances (on different hosts) form one HA
         front door reachable at <name>.<tailnet>. Empty disables it.
 
