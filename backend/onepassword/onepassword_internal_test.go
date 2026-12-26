@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	op "github.com/1password/onepassword-sdk-go"
@@ -231,6 +232,24 @@ func TestPersistentOOBExits(t *testing.T) {
 
 	require.Equal(t, 1, code, "confirmed core corruption must exit(1)")
 	require.GreaterOrEqual(t, b.OOBCount(), int64(2), "both fault detections counted")
+}
+
+// TestStartOutlastsOutage: giving up would leave the unit to systemd's start limit.
+func TestStartOutlastsOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := testBackend(newFakeItems())
+		up := time.Now().Add(24 * time.Hour)
+		b.connect = func(context.Context) (*conn, string, error) {
+			if time.Now().Before(up) {
+				return nil, "", errors.New("no route to host")
+			}
+
+			return &conn{items: newFakeItems()}, "v1", nil
+		}
+
+		require.NoError(t, b.start(t.Context()))
+		require.Less(t, time.Since(up), 5*time.Minute)
+	})
 }
 
 // TestProactiveRecycleExits: once the WASM core is past its max age, the backend

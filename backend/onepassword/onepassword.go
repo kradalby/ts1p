@@ -237,15 +237,22 @@ var errMetaTooLarge = errors.New("ts1p-meta is over 1Password's ~1MiB item limit
 // than surfacing later as an opaque store-layer 500.
 var errInvalidRecord = errors.New("onepassword: invalid stored record")
 
+// startFaultLimit is how long startup may see nothing but WASM faults. One can pass,
+// and leaving at once would reach systemd's start limit.
+const startFaultLimit = 5 * time.Minute
+
 // start establishes the initial connection, retrying transient failures with
 // backoff until ctx is cancelled. Deliberately unbounded in time: this is the
 // secrets server the rest of the infrastructure boots against, and a bounded
 // retry that exits during an ordinary upstream outage trips systemd's
 // start-limit and parks the unit in failed state — a permanent, human-gated
 // outage manufactured from a temporary one. Misconfiguration (bad vault name,
-// bad credentials) still fails fast via backoff.Permanent below.
+// bad credentials) still fails fast via backoff.Permanent below, and a core that
+// stays corrupted ends it after startFaultLimit.
 func (b *Backend) start(ctx context.Context) error {
-	var opts []backoff.RetryOption
+	var faulting time.Time // since when every try has faulted
+
+	opts := []backoff.RetryOption{backoff.WithMaxElapsedTime(0)} // the default gives up after 15 minutes
 	if b.startBackOff != nil {
 		opts = append(opts, backoff.WithBackOff(b.startBackOff))
 	}
@@ -253,13 +260,20 @@ func (b *Backend) start(ctx context.Context) error {
 	_, err := backoff.Retry(ctx, func() (struct{}, error) {
 		c, vaultID, err := b.connect(ctx)
 		if err != nil {
-			b.log.Warn("connecting to 1Password failed, retrying", "err", err)
-			// A misconfigured vault name or a bad credential never resolves;
-			// fail fast instead of retrying for the full startup window (and
-			// crash-looping systemd).
-			if errors.Is(err, errVaultNotFound) || isAuthError(err) {
+			if !isClientFault(err) {
+				faulting = time.Time{}
+			} else if faulting.IsZero() {
+				faulting = b.now()
+			}
+
+			// A misconfigured vault name or a bad credential never resolves, and
+			// a corrupted core only in a new process.
+			corrupted := !faulting.IsZero() && b.now().Sub(faulting) >= startFaultLimit
+			if errors.Is(err, errVaultNotFound) || isAuthError(err) || corrupted {
 				return struct{}{}, backoff.Permanent(err)
 			}
+
+			b.log.Warn("connecting to 1Password failed, retrying", "err", err)
 
 			return struct{}{}, err
 		}
