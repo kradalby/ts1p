@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	op "github.com/1password/onepassword-sdk-go"
@@ -109,6 +110,27 @@ func TestVaultNotFoundIsPermanent(t *testing.T) {
 	err := b.start(context.Background())
 	require.ErrorIs(t, err, errVaultNotFound)
 	require.Equal(t, 1, calls, "a permanent error must not be retried")
+}
+
+// TestCorruptCoreEndsStart: every try reuses the same core, so only a new process can
+// connect again. Faults that pass are no reason to leave.
+func TestCorruptCoreEndsStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		born := time.Now()
+		b := testBackend(newFakeItems())
+		b.connect = func(context.Context) (*conn, string, error) {
+			// Faults with a break every 3 minutes at the latest, then for good.
+			if age := time.Since(born); age < time.Hour && age%(3*time.Minute) > time.Minute {
+				return nil, "", errors.New("no route to host")
+			}
+
+			return nil, "", errors.New(wasmOOB)
+		}
+
+		require.ErrorContains(t, b.start(t.Context()), "out of bounds")
+		require.Greater(t, time.Since(born), time.Hour)
+		require.Less(t, time.Since(born), time.Hour+startFaultLimit+5*time.Minute)
+	})
 }
 
 // #58: updating a secret must preserve fields a human added to the item, replacing
