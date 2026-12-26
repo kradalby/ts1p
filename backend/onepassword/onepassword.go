@@ -27,7 +27,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -103,7 +102,8 @@ type Backend struct {
 	// core corruption; remove them when kradalby/ts1p#2 is fixed upstream.
 	callTimeout time.Duration    // bounds one SDK call; 0 means sdkCallTimeout (tests shrink it)
 	now         func() time.Time // defaults to time.Now; tests inject a fixed clock
-	exit        func(int)        // defaults to os.Exit; tests capture the code
+	exit        func()           // asks the caller to end the process; may return
+	stopping    <-chan struct{}  // closed when the process begins to stop
 
 	oob            atomic.Int64 // out-of-bounds faults seen at the call boundary
 	ctxCanceled    atomic.Int64 // requests abandoned by the caller
@@ -135,9 +135,15 @@ var lastFaultTS *prometheus.GaugeVec
 // New connects to 1Password with the given service account token and returns a
 // Backend bound to the vault with the given title.
 //
+// ctx is the life of the process: once it ends, no write is started, so that one
+// already sent to 1Password can finish within the shutdown grace.
+//
+// exit asks for a restart after a fault. It may return before the process ends, so
+// the caller can drain, and may be called more than once.
+//
 // The token must come from the environment (e.g. OP_SERVICE_ACCOUNT_TOKEN); do
 // not pass it on the command line.
-func New(ctx context.Context, token, vaultName string, log *slog.Logger) (*Backend, error) {
+func New(ctx context.Context, token, vaultName string, log *slog.Logger, exit func()) (*Backend, error) {
 	if token == "" {
 		return nil, errEmptyToken
 	}
@@ -149,9 +155,10 @@ func New(ctx context.Context, token, vaultName string, log *slog.Logger) (*Backe
 	http.DefaultClient.Transport = orderlyTransport{next: http.DefaultTransport, log: log}
 
 	b := &Backend{
-		log:  log,
-		now:  time.Now,
-		exit: os.Exit,
+		log:      log,
+		now:      time.Now,
+		exit:     exit,
+		stopping: ctx.Done(),
 		connect: func(ctx context.Context) (*conn, string, error) {
 			return connectVault(ctx, token, vaultName)
 		},
@@ -211,6 +218,9 @@ var errVaultNotFound = errors.New("onepassword: vault not found")
 
 // errEmptyToken rejects construction without a service account token.
 var errEmptyToken = errors.New("onepassword: empty service account token")
+
+// errStopping refuses a write that would start during a shutdown.
+var errStopping = errors.New("restarting, nothing was written: retry")
 
 // errEmptySecretName refuses a write with no name, which would otherwise create
 // an untitled vault item. Reads treat an empty name as a plain not-found.
@@ -358,6 +368,14 @@ func (b *Backend) call[T any](ctx context.Context, label string, retryable bool,
 		return zero, err
 	}
 
+	if !retryable {
+		select {
+		case <-b.stopping:
+			return zero, classify(label, errStopping)
+		default:
+		}
+	}
+
 	// Decouple the SDK call from the request context. A client disconnect must
 	// not cancel an in-flight core call mid-input-copy (the suspected OOB
 	// trigger), and the SDK won't honour cancellation inside wasm anyway; our own
@@ -393,7 +411,7 @@ func (b *Backend) call[T any](ctx context.Context, label string, retryable bool,
 		if attempt >= tries {
 			b.log.Error("1Password WASM core corrupted (fault survived retry); exiting for a clean restart",
 				"op", label, "frame", firstWasmFrame(err))
-			b.exit(1)
+			b.exit()
 
 			return zero, classify(label, err)
 		}
@@ -420,7 +438,7 @@ func (b *Backend) call[T any](ctx context.Context, label string, retryable bool,
 		if b.consecTimeouts.Add(1) >= maxConsecTimeouts {
 			b.log.Error("1Password WASM core hung (consecutive call timeouts); exiting for a clean restart",
 				"op", label, "consecutive", b.consecTimeouts.Load())
-			b.exit(1)
+			b.exit()
 		}
 	}
 

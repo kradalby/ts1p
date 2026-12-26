@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -117,11 +119,10 @@ func TestServeAll(t *testing.T) {
 		errDead := errors.New("listener died")
 		good := listen(t)
 		fail := make(chan struct{})
+		bad := failingListener{listen(t), fail, errDead}
 		done := make(chan error, 1)
 
-		go func() {
-			done <- serveAll(httpServer(http.NotFoundHandler()), good, failingListener{listen(t), fail, errDead})
-		}()
+		go func() { done <- serveAll(httpServer(http.NotFoundHandler()), good, bad) }()
 
 		require.NoError(t, get(t.Context(), good))
 		close(fail)
@@ -139,7 +140,7 @@ func TestBuildBackendValidation(t *testing.T) {
 
 	t.Run("missing_vault", func(t *testing.T) {
 		cfg := &config{dev: &f, vault: str("")}
-		_, _, _, err := buildBackend(ctx, slog.Default(), cfg)
+		_, _, _, err := buildBackend(ctx, slog.Default(), cfg, nil)
 		require.ErrorContains(t, err, "--vault")
 		require.ErrorContains(t, err, "TS1P_VAULT")
 	})
@@ -147,7 +148,7 @@ func TestBuildBackendValidation(t *testing.T) {
 		t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "")
 
 		cfg := &config{dev: &f, vault: str("v")}
-		_, _, _, err := buildBackend(ctx, slog.Default(), cfg)
+		_, _, _, err := buildBackend(ctx, slog.Default(), cfg, nil)
 		require.ErrorContains(t, err, "OP_SERVICE_ACCOUNT_TOKEN")
 	})
 }
@@ -284,6 +285,125 @@ func getLoopback(t *testing.T, mux *http.ServeMux, path string) (int, string) {
 	mux.ServeHTTP(rec, req)
 
 	return rec.Code, rec.Body.String()
+}
+
+// A restart the backend asks for must finish open requests, on every listener.
+func TestRunGracefullyDrains(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	hs := httpServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+
+		<-release
+
+		_, _ = io.WriteString(w, "done")
+	}))
+
+	var lc net.ListenConfig
+
+	lns := make([]net.Listener, 0, 2)
+	bodies := make(chan string, 2)
+
+	for range 2 {
+		l, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+
+		lns = append(lns, l)
+
+		go func() {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+l.Addr().String(), nil)
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				bodies <- err.Error()
+				return
+			}
+			defer resp.Body.Close()
+
+			b, _ := io.ReadAll(resp.Body)
+			bodies <- string(b)
+		}()
+	}
+
+	err := runGracefully(t.Context(), func(int) {}, func(ctx context.Context, exit func()) error {
+		drained := shutdownOnDone(ctx, slog.New(slog.DiscardHandler), hs)
+		served := make(chan error, 1)
+
+		go func() { served <- serveAll(hs, lns...) }()
+
+		<-entered
+		<-entered
+		exit()
+		require.NoError(t, <-served)
+
+		select {
+		case <-drained:
+			t.Error("drained with requests open")
+		default:
+		}
+
+		close(release)
+		require.Equal(t, "done", <-bodies)
+		require.Equal(t, "done", <-bodies)
+		<-drained
+
+		return nil
+	})
+	require.ErrorIs(t, err, errBackendFault)
+}
+
+func TestRunGracefullyForces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		codes := make(chan int, 1)
+		start := time.Now()
+
+		_ = runGracefully(t.Context(), func(c int) { codes <- c }, func(ctx context.Context, exit func()) error {
+			exit()
+			require.Error(t, ctx.Err())
+			require.Equal(t, 1, <-codes, "a stalled drain must not keep the process")
+			require.Equal(t, faultGrace, time.Since(start))
+
+			return nil
+		})
+	})
+}
+
+// The warmer can find a fault after the server has drained.
+func TestRunGracefullySeesFaultInCleanup(t *testing.T) {
+	err := runGracefully(t.Context(), func(int) {}, func(_ context.Context, exit func()) error {
+		defer exit()
+
+		return nil
+	})
+	require.ErrorIs(t, err, errBackendFault)
+}
+
+func TestRunGracefullyWithoutFault(t *testing.T) {
+	require.NoError(t, runGracefully(t.Context(), func(int) {}, func(context.Context, func()) error { return nil }))
+}
+
+// While tsnet still forwards to the port, nobody else may bind it.
+func TestBoundListenerKeepsPort(t *testing.T) {
+	var lc net.ListenConfig
+
+	raw, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	hs := httpServer(http.NotFoundHandler())
+	served := make(chan error, 1)
+
+	go func() { served <- serveAll(hs, &boundListener{Listener: raw}) }()
+
+	require.NoError(t, hs.Shutdown(t.Context()))
+	require.NoError(t, <-served)
+
+	_, err = lc.Listen(t.Context(), "tcp", raw.Addr().String())
+	require.ErrorIs(t, err, syscall.EADDRINUSE)
+
+	require.NoError(t, raw.Close())
+
+	again, err := lc.Listen(t.Context(), "tcp", raw.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, again.Close())
 }
 
 // A forged header must not reach the handler, nor stop the listener.

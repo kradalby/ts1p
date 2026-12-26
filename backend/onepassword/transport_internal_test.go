@@ -104,7 +104,7 @@ func TestNewInstallsTransport(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // no request leaves
 
-	_, err := New(ctx, fakeToken(), "v", slog.New(slog.DiscardHandler))
+	_, err := New(ctx, fakeToken(), "v", slog.New(slog.DiscardHandler), func() {})
 	require.Error(t, err)
 	require.IsType(t, orderlyTransport{}, http.DefaultClient.Transport)
 }

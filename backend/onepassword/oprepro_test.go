@@ -52,7 +52,7 @@ func TestOOBReproduction(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	b, err := onepassword.New(ctx, token, vault, slog.Default())
+	b, err := onepassword.New(ctx, token, vault, slog.Default(), func() { os.Exit(1) })
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = b.Close() })
 
