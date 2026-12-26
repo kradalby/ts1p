@@ -104,7 +104,7 @@ func newCommand(log *slog.Logger, lvl *slog.LevelVar) *ff.Command {
 	fs := ff.NewFlagSet("ts1p")
 	cfg := &config{
 		hostname:        fs.StringLong("hostname", "ts1p", "tailnet hostname to serve as"),
-		stateDir:        fs.StringLong("state-dir", "", "directory for tsnet state and the audit log (required)"),
+		stateDir:        fs.StringLong("state-dir", "", "directory for tsnet state (required)"),
 		vault:           fs.StringLong("vault", "", "1Password vault name holding the secrets (required unless --dev)"),
 		loginServer:     fs.StringLong("login-server", "", "Tailscale control URL (optional)"),
 		cacheExpiry:     fs.DurationLong("cache-expiry", time.Hour, "base lifetime of a cached 1Password read before refetch (jittered ±20% per entry); 0 caches forever (entries never expire and the warmer is disabled)"),
@@ -207,18 +207,12 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config) error {
 		return fmt.Errorf("tailscale did not come up: %w", err)
 	}
 
-	auditLog, err := audit.NewFile(filepath.Join(*cfg.stateDir, "audit.log"))
-	if err != nil {
-		return fmt.Errorf("opening audit log: %w", err)
-	}
-	defer func() { _ = auditLog.Close() }()
-
 	mux := http.NewServeMux()
 
 	srv, err := server.New(server.Config{
 		Store:  store.New(be),
 		WhoIs:  lc.WhoIs,
-		Audit:  auditLog,
+		Audit:  audit.New(auditWriter{os.Stdout}),
 		Mux:    mux,
 		Logger: log,
 	})
@@ -606,7 +600,7 @@ func serveTLS(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *http
 // shutdownOnDone gracefully shuts down the given servers when ctx is cancelled.
 // The returned channel closes when the drain has finished: Serve returns
 // ErrServerClosed the moment Shutdown closes the listener, so without waiting
-// on it serve()'s defers would tear down the audit log, tsnet, and the backend
+// on it serve()'s defers would tear down tsnet and the backend
 // under the very requests the grace period exists to finish.
 func shutdownOnDone(ctx context.Context, log *slog.Logger, servers ...*http.Server) <-chan struct{} {
 	done := make(chan struct{})
@@ -627,6 +621,10 @@ func shutdownOnDone(ctx context.Context, log *slog.Logger, servers ...*http.Serv
 
 	return done
 }
+
+// auditWriter hides the file's Sync, which fails on the pipe or socket that
+// stdout usually is.
+type auditWriter struct{ io.Writer }
 
 // sdReady tells systemd (Type=notify) the listener is up and serving, so
 // "active" means ready and dependent units can order on it. A no-op outside

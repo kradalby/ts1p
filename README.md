@@ -137,9 +137,12 @@ on a loopback-only debug listener (`--debug-addr`, default `127.0.0.1:9090`).
 }
 ```
 
-The audit log (`/var/lib/ts1p/audit.log`, one JSON line per authorized-or-denied
-call) grows without bound and ts1p holds its fd open; rotate it with copytruncate
-semantics, or restart ts1p after an external move.
+The audit log is one JSON line on stdout per authorized-or-denied call, so journald
+stores and rotates it. How long entries last depends on the journal's size limit.
+
+```sh
+journalctl -u ts1p -o cat | grep '^{'
+```
 
 ## High availability
 

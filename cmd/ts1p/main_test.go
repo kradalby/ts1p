@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -283,4 +284,20 @@ func getLoopback(t *testing.T, mux *http.ServeMux, path string) (int, string) {
 	mux.ServeHTTP(rec, req)
 
 	return rec.Code, rec.Body.String()
+}
+
+// systemd gives stdout as a socket, where Sync fails.
+func TestAuditWriterIgnoresSync(t *testing.T) {
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+
+	defer r.Close()
+
+	require.Error(t, w.Sync())
+	require.NoError(t, audit.New(auditWriter{w}).WriteEntries(&audit.Entry{Secret: "s"}))
+	require.NoError(t, w.Close())
+
+	b, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Contains(t, string(b), `"secret":"s"`)
 }
