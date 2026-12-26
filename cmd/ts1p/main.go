@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -126,7 +127,9 @@ func newCommand(log *slog.Logger, lvl *slog.LevelVar) *ff.Command {
 				return fmt.Errorf("invalid --log-level %q: %w", *cfg.logLevel, err)
 			}
 
-			return serve(ctx, log, cfg)
+			return runGracefully(ctx, os.Exit, func(ctx context.Context, exit func()) error {
+				return serve(ctx, log, cfg, exit)
+			})
 		},
 	}
 
@@ -141,9 +144,10 @@ var (
 	errTokenRequired    = errors.New("OP_SERVICE_ACCOUNT_TOKEN is required")
 	errServiceOS        = errors.New("--service needs Linux: ts1p reads /proc/net/tcp to authenticate tsnet")
 	errNoTLSDomains     = errors.New("tailscale did not provide TLS domains")
+	errBackendFault     = errors.New("the backend asked for a restart after a fault")
 )
 
-func serve(ctx context.Context, log *slog.Logger, cfg *config) error {
+func serve(ctx context.Context, log *slog.Logger, cfg *config, exit func()) error {
 	// Validate everything cheap before the expensive startup work (1Password
 	// connect retries, tsnet up), so a typo fails in milliseconds.
 	if *cfg.stateDir == "" {
@@ -169,7 +173,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config) error {
 	// tailscaled-level logs (node metadata, peers, timings) to log.tailscale.com.
 	envknob.SetNoLogsNoSupport()
 
-	be, cached, closeBackend, err := buildBackend(ctx, log, cfg)
+	be, cached, closeBackend, err := buildBackend(ctx, log, cfg, exit)
 	if err != nil {
 		return err
 	}
@@ -259,14 +263,14 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config) error {
 
 	switch chooseServeMode(*cfg.dev, svc) {
 	case modeDev:
-		return serveDev(ctx, log, ts, mux, *cfg.hostname)
+		err = serveDev(ctx, log, ts, mux, *cfg.hostname)
 	case modeService:
-		return serveService(ctx, log, ts, mux, svc)
+		err = serveService(ctx, log, ts, mux, svc)
 	case modeTLS:
-		return serveTLS(ctx, log, ts, mux)
+		err = serveTLS(ctx, log, ts, mux)
 	}
 
-	panic("unreachable")
+	return err
 }
 
 // serveMode is how the API is exposed on the tailnet.
@@ -415,7 +419,7 @@ func publishRuntimeVars() {
 // is an in-memory backend (no cache); otherwise a 1Password vault behind the
 // expiry cache, which is also returned concretely so the caller can warm and
 // flush it.
-func buildBackend(ctx context.Context, log *slog.Logger, cfg *config) (backend.Backend, *cache.Cache, func() error, error) {
+func buildBackend(ctx context.Context, log *slog.Logger, cfg *config, exit func()) (backend.Backend, *cache.Cache, func() error, error) {
 	if *cfg.dev {
 		return mem.New(), nil, func() error { return nil }, nil
 	}
@@ -429,7 +433,7 @@ func buildBackend(ctx context.Context, log *slog.Logger, cfg *config) (backend.B
 		return nil, nil, nil, errTokenRequired
 	}
 
-	be, err := onepassword.New(ctx, token, *cfg.vault, log)
+	be, err := onepassword.New(ctx, token, *cfg.vault, log, exit)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("connecting to 1Password: %w", err)
 	}
@@ -439,10 +443,18 @@ func buildBackend(ctx context.Context, log *slog.Logger, cfg *config) (backend.B
 	return cached, cached, cached.Close, nil
 }
 
-// HTTP server timeouts, shared by the dev and TLS listeners.
+// HTTP server timeouts, shared by every listener.
 const (
 	readHeaderTimeout = 10 * time.Second
-	shutdownGrace     = 5 * time.Second
+	// shutdownGrace outlasts one 1Password call (30s), so a write that has begun
+	// still gets its answer; none begins later. systemd kills the unit at 90s.
+	shutdownGrace = 35 * time.Second
+	// faultGrace is the same for a backend that no longer answers.
+	faultGrace = 5 * time.Second
+	// flushDelay lets tsnet send what the server has written: Shutdown returns
+	// when the replies are in a buffer, and closing tsnet drops that buffer. Best
+	// effort: tsnet does not say when the buffer is empty.
+	flushDelay = time.Second
 )
 
 // httpServer builds an *http.Server with the shared header-read timeout.
@@ -508,14 +520,19 @@ func serveService(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *
 
 		return fmt.Errorf("advertising Tailscale Service %q: %w", svc, err)
 	}
+	// Closing ln stops packets for the service, also those of open requests, so
+	// the server gets only the socket under it and ln outlives the drain. That
+	// socket stays bound until then: tsnet still forwards to its port, and another
+	// local process could take a free port and answer as this service.
+	defer func() { _ = ln.Close() }()
 
 	hs := httpServer(tsweb.BrowserHeaderHandler(mux))
-	done := shutdownOnDone(ctx, log, hs) // Shutdown closes ln, which de-advertises the service
+	done := shutdownOnDone(ctx, log, hs)
 
 	log.Info("ts1p serving Tailscale Service", "service", svc, "fqdn", ln.FQDN)
 	sdReady(log)
 
-	err = serveAll(hs, peerListener(log, ln, checkOwnConn), nodeLn)
+	err = serveAll(hs, peerListener(log, &boundListener{Listener: ln.Listener}, checkOwnConn), nodeLn)
 	if err != nil {
 		return fmt.Errorf("serving HTTPS: %w", err)
 	}
@@ -523,6 +540,34 @@ func serveService(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *
 	<-done
 
 	return nil
+}
+
+// boundListener stops accepting on Close but keeps its port. The owner closes
+// the listener under it.
+type boundListener struct {
+	net.Listener
+
+	closed atomic.Bool
+}
+
+func (l *boundListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil && l.closed.Load() {
+		return nil, net.ErrClosed
+	}
+
+	return c, err
+}
+
+func (l *boundListener) Close() error {
+	l.closed.Store(true)
+
+	d, ok := l.Listener.(interface{ SetDeadline(t time.Time) error })
+	if !ok {
+		return l.Listener.Close()
+	}
+
+	return d.SetDeadline(time.Unix(1, 0)) // wakes Accept
 }
 
 // peerListener makes connections from tsnet's service socket carry the tailnet
@@ -643,9 +688,34 @@ func shutdownOnDone(ctx context.Context, log *slog.Logger, servers ...*http.Serv
 		for _, s := range servers {
 			_ = s.Shutdown(sctx)
 		}
+
+		<-time.After(flushDelay)
 	}()
 
 	return done
+}
+
+// runGracefully calls run with a context and an exit function for code that needs
+// the process to restart after a fault. exit cancels the context, so the serve loop
+// drains and withdraws as it does on a signal, and ends the process itself if that
+// takes longer than faultGrace. It looks for a fault only after run's cleanup, which
+// can still find one.
+func runGracefully(ctx context.Context, osExit func(int), run func(ctx context.Context, exit func()) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var fault atomic.Bool
+
+	err := run(ctx, func() {
+		fault.Store(true)
+		cancel()
+		time.AfterFunc(faultGrace, func() { osExit(1) })
+	})
+	if err == nil && fault.Load() {
+		return errBackendFault
+	}
+
+	return err
 }
 
 // auditWriter hides the file's Sync, which fails on the pipe or socket that

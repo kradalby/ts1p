@@ -152,7 +152,7 @@ func testBackend(items itemsAPI) *Backend {
 		vaultID:      "v1",
 		conn:         &conn{items: items},
 		now:          time.Now,
-		exit:         func(int) {},
+		exit:         func() {},
 		retryBackOff: func() backoff.BackOff { return backoff.NewConstantBackOff(time.Millisecond) },
 		connect: func(context.Context) (*conn, string, error) {
 			return &conn{items: newFakeItems()}, "v1", nil
@@ -212,7 +212,7 @@ const wasmOOB = "wasm error: out of bounds memory access\n" +
 func TestTransientOOBRecoversOnRetry(t *testing.T) {
 	b := testBackend(&fakeItems{vaultID: "v1", byID: map[string]op.Item{}, listErrOnce: errors.New(wasmOOB)})
 	exited := false
-	b.exit = func(int) { exited = true }
+	b.exit = func() { exited = true }
 
 	names, err := b.List(context.Background())
 	require.NoError(t, err)
@@ -222,15 +222,15 @@ func TestTransientOOBRecoversOnRetry(t *testing.T) {
 }
 
 // TestPersistentOOBExits: an OOB that survives the retry means the shared WASM
-// core is wedged; the backend must exit(1) so systemd restarts with a fresh core.
+// core is wedged; the backend must exit so systemd restarts with a fresh core.
 func TestPersistentOOBExits(t *testing.T) {
 	b := testBackend(&fakeItems{vaultID: "v1", byID: map[string]op.Item{}, listErr: errors.New(wasmOOB)})
-	code := -1
-	b.exit = func(c int) { code = c }
+	exited := false
+	b.exit = func() { exited = true }
 
 	_, _ = b.List(context.Background())
 
-	require.Equal(t, 1, code, "confirmed core corruption must exit(1)")
+	require.True(t, exited, "confirmed core corruption must exit")
 	require.GreaterOrEqual(t, b.OOBCount(), int64(2), "both fault detections counted")
 }
 
@@ -250,6 +250,27 @@ func TestStartOutlastsOutage(t *testing.T) {
 		require.NoError(t, b.start(t.Context()))
 		require.Less(t, time.Since(up), 5*time.Minute)
 	})
+}
+
+// TestNoWriteStartsWhileStopping: a write that starts late in a shutdown could
+// take effect after its caller is gone. Reads go on.
+func TestNoWriteStartsWhileStopping(t *testing.T) {
+	stopping := make(chan struct{})
+	b := testBackend(newFakeItems())
+	b.stopping = stopping
+
+	rec := func(v string) *backend.Record {
+		return &backend.Record{Name: "k", Versions: map[api.SecretVersion][]byte{1: []byte(v)}, Active: 1, Latest: 1}
+	}
+	require.NoError(t, b.Save(t.Context(), "k", rec("old")))
+	close(stopping)
+
+	require.ErrorIs(t, b.Save(t.Context(), "k", rec("new")), backend.ErrUnavailable)
+	require.ErrorIs(t, b.Delete(t.Context(), "k"), backend.ErrUnavailable)
+
+	got, err := b.Load(t.Context(), "k")
+	require.NoError(t, err)
+	require.Equal(t, "old", string(got.Versions[1]))
 }
 
 // TestCtxCanceledCounted: a request abandoned by the caller is counted (the ramp
@@ -412,8 +433,8 @@ func TestConsecutiveTimeoutsExit(t *testing.T) {
 	f.byID["id-1"] = op.Item{ID: "id-1", Title: "k", VaultID: "v1", Fields: mustFields(t)}
 	b := testBackend(f)
 	b.callTimeout = 20 * time.Millisecond
-	code := -1
-	b.exit = func(c int) { code = c }
+	exited := false
+	b.exit = func() { exited = true }
 
 	// Prime the ID memo while the fake is healthy, then hang everything: a
 	// truly wedged core times out Gets and Lists alike, so no call in between
@@ -431,7 +452,7 @@ func TestConsecutiveTimeoutsExit(t *testing.T) {
 		require.Error(t, err)
 	}
 
-	require.Equal(t, 1, code, "a hung core must exit for a clean restart")
+	require.True(t, exited, "a hung core must exit for a clean restart")
 	require.GreaterOrEqual(t, b.coreTimeout.Load(), int64(maxConsecTimeouts))
 }
 
