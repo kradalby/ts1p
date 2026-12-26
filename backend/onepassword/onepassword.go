@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"math/rand/v2"
 	"net/http"
 	"os"
 	"slices"
@@ -77,11 +76,11 @@ type conn struct {
 // Backend is a 1Password-backed backend.Backend.
 //
 // The 1Password SDK's extism/wazero WASM core is a process-global instance that
-// corrupts under sustained uptime (out-of-bounds memory access) and cannot be
-// reloaded in-process on v0.4.0 — recreating the client reuses the same wedged
-// core. The only reliable reset is a process restart. So instead of pretending
-// to self-heal, the backend records faults, recycles proactively, and exits on
-// confirmed corruption so systemd restarts with a fresh core. See kradalby/ts1p#2.
+// can corrupt (out-of-bounds memory access) and cannot be reloaded in-process:
+// recreating the client reuses the same wedged core. Only a process restart resets
+// it. orderlyTransport removes the known cause. For any other, the backend records
+// faults and exits on confirmed corruption, so systemd restarts with a fresh core.
+// See kradalby/ts1p#2.
 type Backend struct {
 	log     *slog.Logger
 	vaultID string
@@ -102,8 +101,6 @@ type Backend struct {
 
 	// TODO(kradalby): the fields below exist only to work around the SDK's WASM
 	// core corruption; remove them when kradalby/ts1p#2 is fixed upstream.
-	maxAge      time.Duration    // 0 disables proactive recycle
-	recycleAt   time.Time        // born + maxAge - jitter; zero when disabled
 	callTimeout time.Duration    // bounds one SDK call; 0 means sdkCallTimeout (tests shrink it)
 	now         func() time.Time // defaults to time.Now; tests inject a fixed clock
 	exit        func(int)        // defaults to os.Exit; tests capture the code
@@ -136,13 +133,11 @@ var publishOnce sync.Once
 var lastFaultTS *prometheus.GaugeVec
 
 // New connects to 1Password with the given service account token and returns a
-// Backend bound to the vault with the given title. maxAge, if > 0, recycles the
-// process (exits for a clean restart) once the WASM core has been alive that
-// long; see kradalby/ts1p#2.
+// Backend bound to the vault with the given title.
 //
 // The token must come from the environment (e.g. OP_SERVICE_ACCOUNT_TOKEN); do
 // not pass it on the command line.
-func New(ctx context.Context, token, vaultName string, log *slog.Logger, maxAge time.Duration) (*Backend, error) {
+func New(ctx context.Context, token, vaultName string, log *slog.Logger) (*Backend, error) {
 	if token == "" {
 		return nil, errEmptyToken
 	}
@@ -154,10 +149,9 @@ func New(ctx context.Context, token, vaultName string, log *slog.Logger, maxAge 
 	http.DefaultClient.Transport = orderlyTransport{next: http.DefaultTransport, log: log}
 
 	b := &Backend{
-		log:    log,
-		maxAge: maxAge,
-		now:    time.Now,
-		exit:   os.Exit,
+		log:  log,
+		now:  time.Now,
+		exit: os.Exit,
 		connect: func(ctx context.Context) (*conn, string, error) {
 			return connectVault(ctx, token, vaultName)
 		},
@@ -286,13 +280,6 @@ func (b *Backend) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// TODO(kradalby): remove with the rest of the WASM-core workaround (#2).
-	if b.maxAge > 0 {
-		// Jitter down by up to 10% so a fleet does not recycle in lockstep.
-		//nolint:gosec // scheduling jitter, not security-sensitive
-		jitter := rand.N(b.maxAge/10 + 1)
-		b.recycleAt = b.now().Add(b.maxAge - jitter)
-	}
 
 	return nil
 }
@@ -364,8 +351,6 @@ func (b *Backend) call[T any](ctx context.Context, label string, retryable bool,
 
 	start := b.now()
 
-	b.recycleIfStale()
-
 	// Caller already gone: don't spend a core call on it.
 	err := ctx.Err()
 	if err != nil {
@@ -425,7 +410,7 @@ func (b *Backend) call[T any](ctx context.Context, label string, retryable bool,
 		return v, nil
 	}
 	// Our own deadline fired while the request was still live: the core is hung.
-	// Repeated core timeouts are as strong a recycle signal as an OOB — each one
+	// Repeated core timeouts are as strong a restart signal as an OOB — each one
 	// also leaks a goroutine parked on the SDK's global lock — so after a few in
 	// a row with no success in between, exit for a clean restart instead of
 	// browning out forever.
@@ -451,7 +436,7 @@ func (b *Backend) call[T any](ctx context.Context, label string, retryable bool,
 }
 
 // maxConsecTimeouts is how many core timeouts in a row (no intervening
-// successful call) confirm a hung core and trigger a recycle exit.
+// successful call) confirm a hung core and trigger a restart.
 //
 // TODO(kradalby): remove with the rest of the WASM-core workaround (#2).
 const maxConsecTimeouts = 3
@@ -482,7 +467,7 @@ func isAuthError(err error) bool {
 // runOp runs fn, racing it against ctx so the backend's sdkCallTimeout actually
 // bounds a hung WASM call (the SDK does not honour cancellation inside wasm). A
 // timed-out goroutine is abandoned; it holds the SDK's global lock until the
-// process recycles, which is the documented failure mode. Retryable ops get
+// process restarts, which is the documented failure mode. Retryable ops get
 // bounded transient-retry; non-retryable ops run exactly once.
 func (b *Backend) runOp[T any](ctx context.Context, retryable bool, fn func(context.Context, itemsAPI) (T, error)) (T, error) {
 	once := func() (T, error) { return raceCtx(ctx, func() (T, error) { return fn(ctx, b.conn.items) }) }
@@ -559,22 +544,6 @@ func (b *Backend) noteCancel() {
 func (b *Backend) recordTimeout(label string) {
 	b.coreTimeout.Add(1)
 	b.log.Warn("1Password SDK call timed out (core may be hung)", "op", label, "timeout", sdkCallTimeout)
-}
-
-// recycleIfStale exits the process once the WASM core has been alive past
-// recycleAt, so systemd restarts with a fresh core before corruption sets in.
-// The background cache warmer drives this path off the request path, which is
-// intentional: a recycle is a clean restart, and the warmer is the main thing
-// keeping the core busy. Recycling is opt-in (op-max-age, default 0).
-//
-// TODO(kradalby): remove with the rest of the WASM-core workaround (#2).
-func (b *Backend) recycleIfStale() {
-	if b.recycleAt.IsZero() || b.now().Before(b.recycleAt) {
-		return
-	}
-
-	b.log.Warn("recycling 1Password WASM core: max age reached, exiting for a clean restart", "max_age", b.maxAge)
-	b.exit(0)
 }
 
 // --- WASM-core fault forensics. TODO(kradalby): remove when kradalby/ts1p#2 is

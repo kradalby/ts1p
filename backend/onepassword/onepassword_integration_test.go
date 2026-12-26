@@ -27,7 +27,7 @@ func TestIntegration(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	b, err := onepassword.New(ctx, token, vault, slog.Default(), 0)
+	b, err := onepassword.New(ctx, token, vault, slog.Default())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = b.Close() })
 

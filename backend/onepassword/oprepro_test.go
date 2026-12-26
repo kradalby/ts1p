@@ -52,9 +52,7 @@ func TestOOBReproduction(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	// maxAge 0: never recycle, so the stress keeps hammering the same core to
-	// maximise the chance of provoking the OOB.
-	b, err := onepassword.New(ctx, token, vault, slog.Default(), 0)
+	b, err := onepassword.New(ctx, token, vault, slog.Default())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = b.Close() })
 

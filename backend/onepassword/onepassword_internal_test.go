@@ -144,7 +144,7 @@ func newTestBackend() *Backend {
 }
 
 // testBackend builds a Backend over items with safe test defaults: a no-op exit
-// (so a recycle/fatal path never kills the test runner), a healthy connect, and
+// (so a fatal path never kills the test runner), a healthy connect, and
 // millisecond retry pacing.
 func testBackend(items itemsAPI) *Backend {
 	return &Backend{
@@ -250,19 +250,6 @@ func TestStartOutlastsOutage(t *testing.T) {
 		require.NoError(t, b.start(t.Context()))
 		require.Less(t, time.Since(up), 5*time.Minute)
 	})
-}
-
-// TestProactiveRecycleExits: once the WASM core is past its max age, the backend
-// exits(0) for a clean systemd restart before corruption sets in.
-func TestProactiveRecycleExits(t *testing.T) {
-	b := testBackend(newFakeItems())
-	b.recycleAt = time.Now().Add(-time.Minute) // already due
-	code := -1
-	b.exit = func(c int) { code = c }
-
-	_, _ = b.List(context.Background())
-
-	require.Equal(t, 0, code, "proactive recycle must exit(0)")
 }
 
 // TestCtxCanceledCounted: a request abandoned by the caller is counted (the ramp

@@ -224,7 +224,7 @@ func buildDashboard() (dashboard.Dashboard, error) {
 		// Row 3 — 1Password backend: the WASM core's failure modes.
 		WithRow(dashboard.NewRowBuilder("1Password backend")).
 		WithPanel(
-			timeseriesPanel("Faults by type", "Rate of 1Password SDK faults across the scope, split by kind. rate-limited = hitting the service-account quota; auth-failed = credential problem; out-of-bounds/core-timeout = a wedged WASM core (triggers a process recycle). The full WASM stack frame of the most recent fault is in the service logs.",
+			timeseriesPanel("Faults by type", "Rate of 1Password SDK faults across the scope, split by kind. rate-limited = hitting the service-account quota; auth-failed = credential problem; out-of-bounds/core-timeout = a wedged WASM core (restarts the process). The full WASM stack frame of the most recent fault is in the service logs.",
 				units.OpsPerSecond,
 				query(`sum(rate(ts1p_op_oob_total`+sel+`[5m]))`, "out-of-bounds"),
 				query(`sum(rate(ts1p_op_ctx_canceled_total`+sel+`[5m]))`, "ctx-canceled"),
@@ -268,7 +268,7 @@ func buildDashboard() (dashboard.Dashboard, error) {
 				Min(0).Max(1),
 		).
 		WithPanel(
-			timeseriesPanel("Uptime", "Time since process start, per instance. A sudden drop to ~0 is a restart or crash (e.g. a WASM-core recycle).",
+			timeseriesPanel("Uptime", "Time since process start, per instance. A sudden drop to ~0 is a restart or crash (e.g. on a corrupted WASM core).",
 				units.Seconds,
 				query(`time() - process_start_time_seconds`+sel, "{{instance}}")),
 		).
