@@ -192,6 +192,10 @@ Service mode is off by default and not covered by the VM e2e test.
   (`TS_NO_LOGS_NO_SUPPORT`); a secrets server must not phone home, even metadata.
 - Identity is Tailscale WhoIs on the source address, so traffic through a subnet
   router inherits the router's grants. Don't grant secrets to subnet routers.
+- With `--service`, tsnet hands connections to ts1p over loopback with the peer's
+  address in a PROXY header. ts1p accepts them only from its own user, so run it as
+  a user that nothing else uses. The NixOS module does. This check needs Linux, so
+  `--service` does not start elsewhere.
 
 ## Develop
 
