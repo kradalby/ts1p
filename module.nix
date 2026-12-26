@@ -190,6 +190,8 @@ in
         # SIGTERM goes to the main pid so it drains in-flight requests itself;
         # SIGKILL only mops up stragglers at the stop timeout.
         KillMode = "mixed";
+        # stdout carries the audit log, so journald must not drop a line.
+        LogRateLimitIntervalSec = 0;
 
         # tsnet is a Tailscale node: it needs CAP_NET_ADMIN to set the bypass
         # socket mark (SO_MARK). Without it, tailscale falls back to binding
