@@ -27,6 +27,7 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -149,6 +150,8 @@ func New(ctx context.Context, token, vaultName string, log *slog.Logger, maxAge 
 	if log == nil {
 		log = slog.Default()
 	}
+
+	http.DefaultClient.Transport = orderlyTransport{next: http.DefaultTransport, log: log}
 
 	b := &Backend{
 		log:    log,
