@@ -286,6 +286,54 @@ func getLoopback(t *testing.T, mux *http.ServeMux, path string) (int, string) {
 	return rec.Code, rec.Body.String()
 }
 
+// A forged header must not reach the handler, nor stop the listener.
+func TestPeerListenerChecks(t *testing.T) {
+	var lc net.ListenConfig
+
+	raw, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	errBroken := errors.New("no socket table")
+	verdicts := make(chan error, 4)
+	verdicts <- errForeignConn
+
+	verdicts <- errNoSocket
+
+	verdicts <- nil
+
+	verdicts <- errBroken
+
+	ln := peerListener(slog.New(slog.DiscardHandler), raw, func(net.Addr, net.Addr) error { return <-verdicts })
+	hs := httpServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.RemoteAddr) }))
+
+	served := make(chan error, 1)
+
+	go func() { served <- serveAll(hs, ln) }()
+
+	defer hs.Close()
+
+	ask := func() string {
+		var d net.Dialer
+
+		c, err := d.DialContext(t.Context(), "tcp", raw.Addr().String())
+		require.NoError(t, err)
+
+		defer c.Close()
+
+		require.NoError(t, c.SetDeadline(time.Now().Add(10*time.Second)))
+		_, _ = io.WriteString(c, "PROXY TCP4 100.64.0.1 100.64.0.2 1234 443\r\nGET / HTTP/1.0\r\n\r\n")
+		b, _ := io.ReadAll(c)
+
+		return string(b)
+	}
+
+	require.Empty(t, ask())
+	require.Empty(t, ask())
+	require.Contains(t, ask(), "100.64.0.1:1234")
+	require.Empty(t, ask())
+	require.ErrorIs(t, <-served, errBroken, "a check that cannot work must stop the server")
+}
+
 // systemd gives stdout as a socket, where Sync fails.
 func TestAuditWriterIgnoresSync(t *testing.T) {
 	r, w, err := os.Pipe()

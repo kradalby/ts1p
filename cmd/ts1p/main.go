@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -138,6 +139,7 @@ var (
 	errStateDirRequired = errors.New("--state-dir (or TS1P_STATE_DIR) is required")
 	errVaultRequired    = errors.New("--vault (or TS1P_VAULT) is required")
 	errTokenRequired    = errors.New("OP_SERVICE_ACCOUNT_TOKEN is required")
+	errServiceOS        = errors.New("--service needs Linux: ts1p reads /proc/net/tcp to authenticate tsnet")
 	errNoTLSDomains     = errors.New("tailscale did not provide TLS domains")
 )
 
@@ -151,6 +153,10 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config) error {
 	var svc string
 
 	if !*cfg.dev && *cfg.service != "" {
+		if runtime.GOOS != "linux" {
+			return errServiceOS
+		}
+
 		var err error
 
 		svc, err = normalizeService(*cfg.service)
@@ -503,7 +509,28 @@ func serveService(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *
 		return fmt.Errorf("advertising Tailscale Service %q: %w", svc, err)
 	}
 
-	pln := &proxyproto.Listener{
+	hs := httpServer(tsweb.BrowserHeaderHandler(mux))
+	done := shutdownOnDone(ctx, log, hs) // Shutdown closes ln, which de-advertises the service
+
+	log.Info("ts1p serving Tailscale Service", "service", svc, "fqdn", ln.FQDN)
+	sdReady(log)
+
+	err = serveAll(hs, peerListener(log, ln, checkOwnConn), nodeLn)
+	if err != nil {
+		return fmt.Errorf("serving HTTPS: %w", err)
+	}
+
+	<-done
+
+	return nil
+}
+
+// peerListener makes connections from tsnet's service socket carry the tailnet
+// peer's address, which tsnet sends in a PROXY header. check refuses connections
+// that tsnet did not open. If check itself fails, Accept does too: a service that
+// can check nobody must go away, so that another instance takes over.
+func peerListener(log *slog.Logger, ln net.Listener, check func(remote, local net.Addr) error) net.Listener {
+	return &proxyproto.Listener{
 		Listener:          ln,
 		ReadHeaderTimeout: readHeaderTimeout,
 		// The PROXY header is the whole identity model here, so require it
@@ -512,24 +539,23 @@ func serveService(ctx context.Context, log *slog.Logger, ts *tsnet.Server, mux *
 		// USE, a header-less connection would have been served with the raw
 		// tsnet-internal RemoteAddr, which is exactly the ACL bypass described
 		// above. Pinning it keeps a future default flip from moving it back.
-		ConnPolicy: func(proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
+		//
+		// tsnet forwards over loopback TCP, which every local process can reach,
+		// so a header counts only on a connection our own user opened.
+		ConnPolicy: func(o proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
+			err := check(o.Upstream, o.Downstream)
+			if errors.Is(err, errForeignConn) || errors.Is(err, errNoSocket) {
+				log.Error("refused a connection to the service socket", "from", o.Upstream, "err", err)
+				return proxyproto.REJECT, fmt.Errorf("%w: %w", proxyproto.ErrInvalidUpstream, err)
+			}
+
+			if err != nil {
+				return proxyproto.REJECT, fmt.Errorf("checking a connection to the service socket: %w", err)
+			}
+
 			return proxyproto.REQUIRE, nil
 		},
 	}
-	hs := httpServer(tsweb.BrowserHeaderHandler(mux))
-	done := shutdownOnDone(ctx, log, hs) // Shutdown closes ln, which de-advertises the service
-
-	log.Info("ts1p serving Tailscale Service", "service", svc, "fqdn", ln.FQDN)
-	sdReady(log)
-
-	err = serveAll(hs, pln, nodeLn)
-	if err != nil {
-		return fmt.Errorf("serving HTTPS: %w", err)
-	}
-
-	<-done
-
-	return nil
 }
 
 // serveAll serves hs on every listener until it is shut down. A listener that
