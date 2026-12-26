@@ -38,7 +38,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	be, err := onepassword.New(ctx, token, vault, slog.Default(), 0)
+	be, err := onepassword.New(ctx, token, vault, slog.Default())
 	require.NoError(t, err)
 	cached := cache.New(be, 0, 0) // 0 TTL: always read through, so we see writes immediately
 	t.Cleanup(func() { _ = cached.Close() })

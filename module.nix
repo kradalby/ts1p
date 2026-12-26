@@ -121,17 +121,6 @@ in
       description = "Keep the 1Password read cache warm in the background so cold reads never hit the request path.";
     };
 
-    # TODO(kradalby): remove with the 1Password WASM-core workaround (kradalby/ts1p#2).
-    opMaxAge = lib.mkOption {
-      type = duration;
-      default = "0";
-      description = ''
-        Recycle (exit for a clean restart) once the 1Password WASM core has been
-        alive this long, working around its corruption under sustained uptime;
-        "0" disables. See https://github.com/kradalby/ts1p/issues/2.
-      '';
-    };
-
   };
 
   config = lib.mkIf cfg.enable {
@@ -160,13 +149,9 @@ in
         "nss-lookup.target"
       ];
 
-      # TODO(kradalby): the start-limit backstop and Restart=always exist for the
-      # 1Password WASM-core recycle/exit workaround; revisit when kradalby/ts1p#2
-      # is fixed. The limit turns a poisoned-input OOB-exit loop into a visible
-      # failed state instead of an endless restart; a proactive recycle (hours
-      # apart) stays well under it, and an upstream outage cannot trip it —
-      # ts1p retries its 1Password connect in-process indefinitely rather than
-      # exiting.
+      # Turns a loop of exits on a corrupted 1Password core (kradalby/ts1p#2) into a
+      # visible failed state. An upstream outage cannot trip it: ts1p retries its
+      # connect until the outage ends.
       startLimitIntervalSec = 600;
       startLimitBurst = 5;
 
@@ -179,7 +164,6 @@ in
             "--cache-expiry=${cfg.cacheExpiry}"
             "--cache-max-entries=${toString cfg.cacheMaxEntries}"
             "--cache-warm=${lib.boolToString cfg.cacheWarm}"
-            "--op-max-age=${cfg.opMaxAge}"
             "--debug-addr=${cfg.debugAddr}"
           ]
           ++ lib.optional cfg.dev "--dev"
@@ -191,8 +175,6 @@ in
         StateDirectory = "ts1p";
         StateDirectoryMode = "0700";
         DynamicUser = true;
-        # always (not on-failure): a proactive WASM-core recycle exits 0 and must
-        # still restart. See kradalby/ts1p#2.
         Restart = "always";
         RestartSec = "5s";
 

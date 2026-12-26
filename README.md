@@ -29,12 +29,12 @@ setec client ──HTTP──▶ ts1p ──▶ store ──▶ cache ──▶ 
 - **cache**: an expiry read cache with a background warmer, so reads are served
   from memory instead of 1Password.
 
-The 1Password SDK runs a WASM core that corrupts under sustained uptime, so the
-cache also shields it. The warmer re-reads each secret at 75% of `--cache-expiry`
-(about one read per secret per 45 minutes at the 1h default), concurrent misses
-are coalesced, and a resident value is served if 1Password is briefly
-unavailable. `--cache-expiry=0` caches forever and disables the warmer; it does
-not mean "no caching".
+The 1Password SDK runs a single-threaded WASM core, so the cache also shields
+it. The warmer re-reads each secret at 75% of `--cache-expiry` (about one read
+per secret per 45 minutes at the 1h default), concurrent misses are coalesced,
+and a resident value is served if 1Password is briefly unavailable.
+`--cache-expiry=0` caches forever and disables the warmer; it does not mean "no
+caching".
 
 Each secret is one 1Password item: a `value` field with the active version, and
 a `ts1p-meta` JSON field with the full version history. `ts1p-meta` is the source
@@ -139,8 +139,7 @@ on a loopback-only debug listener (`--debug-addr`, default `127.0.0.1:9090`).
 
 The audit log (`/var/lib/ts1p/audit.log`, one JSON line per authorized-or-denied
 call) grows without bound and ts1p holds its fd open; rotate it with copytruncate
-semantics, or let a restart (e.g. an `--op-max-age` recycle) reopen it after an
-external move.
+semantics, or restart ts1p after an external move.
 
 ## High availability
 
@@ -167,9 +166,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H "Sec-X-Tailscale-No-Browser
 ```
 
 Only 204 means flushed. 202 means a flush ran less than a minute ago and this one
-did nothing: retry. 403 means you lack the `delete` grant on `*`. A flush can
-trigger an `--op-max-age` restart, so do one instance at a time: flush it, wait a
-minute, read the rotated secret from its own name, then go to the next.
+did nothing: retry. 403 means you lack the `delete` grant on `*`.
 
 The same address serves `/healthz` and `/metrics`, so you can watch the standby.
 

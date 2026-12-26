@@ -94,7 +94,6 @@ type config struct {
 	cacheExpiry     *time.Duration
 	cacheMaxEntries *int
 	cacheWarm       *bool
-	opMaxAge        *time.Duration
 	service         *string
 	logLevel        *string
 	debugAddr       *string
@@ -111,12 +110,10 @@ func newCommand(log *slog.Logger, lvl *slog.LevelVar) *ff.Command {
 		cacheExpiry:     fs.DurationLong("cache-expiry", time.Hour, "base lifetime of a cached 1Password read before refetch (jittered ±20% per entry); 0 caches forever (entries never expire and the warmer is disabled)"),
 		cacheMaxEntries: fs.IntLong("cache-max-entries", 0, "max cached secrets (0 = unbounded)"),
 		cacheWarm:       fs.BoolLongDefault("cache-warm", true, "keep the 1Password read cache warm in the background so cold reads never hit the request path"),
-		// TODO(kradalby): remove with the 1Password WASM-core workaround (kradalby/ts1p#2).
-		opMaxAge:  fs.DurationLong("op-max-age", 0, "recycle (exit for a clean systemd restart) once the 1Password WASM core has been alive this long; 0 disables, minimum 10m (see kradalby/ts1p#2)"),
-		service:   fs.StringLong("service", "", "advertise as a Tailscale Service (e.g. \"secrets\") besides the node FQDN, so several instances form one HA front door; requires a tagged auth key. Empty serves the node FQDN"),
-		logLevel:  fs.StringLong("log-level", "info", "log level: debug, info, warn or error; debug also surfaces tsnet's verbose backend logs"),
-		debugAddr: fs.StringLong("debug-addr", "127.0.0.1:9090", "loopback address for the full debug listener (pprof, statsviz, /metrics); empty disables it. Keep it on loopback: it exposes pprof, which the tailnet deliberately does not"),
-		dev:       fs.BoolLong("dev", "use an in-memory backend and serve plain HTTP over the tailnet; for testing only: secrets are lost on restart and /debug is unauthenticated"),
+		service:         fs.StringLong("service", "", "advertise as a Tailscale Service (e.g. \"secrets\") besides the node FQDN, so several instances form one HA front door; requires a tagged auth key. Empty serves the node FQDN"),
+		logLevel:        fs.StringLong("log-level", "info", "log level: debug, info, warn or error; debug also surfaces tsnet's verbose backend logs"),
+		debugAddr:       fs.StringLong("debug-addr", "127.0.0.1:9090", "loopback address for the full debug listener (pprof, statsviz, /metrics); empty disables it. Keep it on loopback: it exposes pprof, which the tailnet deliberately does not"),
+		dev:             fs.BoolLong("dev", "use an in-memory backend and serve plain HTTP over the tailnet; for testing only: secrets are lost on restart and /debug is unauthenticated"),
 	}
 	cmd := &ff.Command{
 		Name:  "ts1p",
@@ -141,7 +138,6 @@ var (
 	errStateDirRequired = errors.New("--state-dir (or TS1P_STATE_DIR) is required")
 	errVaultRequired    = errors.New("--vault (or TS1P_VAULT) is required")
 	errTokenRequired    = errors.New("OP_SERVICE_ACCOUNT_TOKEN is required")
-	errOpMaxAgeTooShort = errors.New("--op-max-age is below the 10m minimum (0 disables)")
 	errNoTLSDomains     = errors.New("tailscale did not provide TLS domains")
 )
 
@@ -150,12 +146,6 @@ func serve(ctx context.Context, log *slog.Logger, cfg *config) error {
 	// connect retries, tsnet up), so a typo fails in milliseconds.
 	if *cfg.stateDir == "" {
 		return errStateDirRequired
-	}
-
-	if *cfg.opMaxAge > 0 && *cfg.opMaxAge < 10*time.Minute {
-		// Shorter recycles trip module.nix's systemd start-limit and park the
-		// unit in failed state; the knob is meant to be hours.
-		return fmt.Errorf("%w: %v", errOpMaxAgeTooShort, *cfg.opMaxAge)
 	}
 
 	var svc string
@@ -439,7 +429,7 @@ func buildBackend(ctx context.Context, log *slog.Logger, cfg *config) (backend.B
 		return nil, nil, nil, errTokenRequired
 	}
 
-	be, err := onepassword.New(ctx, token, *cfg.vault, log, *cfg.opMaxAge)
+	be, err := onepassword.New(ctx, token, *cfg.vault, log)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("connecting to 1Password: %w", err)
 	}
