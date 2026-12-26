@@ -169,7 +169,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H "Sec-X-Tailscale-No-Browser
 ```
 
 Only 204 means flushed. 202 means a flush ran less than a minute ago and this one
-did nothing: retry. 403 means you lack the `delete` grant on `*`.
+did nothing: retry. 403 means you lack the `delete` grant on `*`. Without it, refresh
+one secret: `POST /api/get` with `Cache-Control: no-cache` on each instance's own
+name, and compare the version.
 
 The same address serves `/healthz` and `/metrics`, so you can watch the standby.
 
