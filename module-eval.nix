@@ -29,11 +29,13 @@ let
     }).config.systemd.services.ts1p.serviceConfig.ExecStart
     );
 
-  prod = execStartFor {
+  prodCfg = {
     enable = true;
     vault = "ts1p";
     environmentFile = "/run/secrets/ts1p";
   };
+  prod = execStartFor prodCfg;
+  noDebug = execStartFor (prodCfg // { debugAddr = ""; });
   dev = execStartFor {
     enable = true;
     dev = true;
@@ -44,4 +46,10 @@ in
 assert check (lib.hasInfix "--vault=ts1p" prod) "prod ExecStart missing --vault: ${prod}";
 assert check (lib.hasInfix "--dev" dev) "dev ExecStart missing --dev: ${dev}";
 assert check (!lib.hasInfix "--vault=" dev) "dev ExecStart must not set --vault: ${dev}";
-pkgs.runCommand "ts1p-module-eval-ok" { } "touch $out"
+# An empty flag must not take the next one: past the flags, only the token is missing.
+pkgs.runCommand "ts1p-module-eval-ok" { } ''
+  ${noDebug} >log 2>&1 || true
+  cat log
+  grep -q "OP_SERVICE_ACCOUNT_TOKEN is required" log
+  touch $out
+''

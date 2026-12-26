@@ -164,7 +164,10 @@ in
             "--cache-expiry=${cfg.cacheExpiry}"
             "--cache-max-entries=${toString cfg.cacheMaxEntries}"
             "--cache-warm=${lib.boolToString cfg.cacheWarm}"
-            "--debug-addr=${cfg.debugAddr}"
+            # Two arguments: ff reads an empty "--debug-addr=" as a missing value
+            # and takes the next flag for it.
+            "--debug-addr"
+            cfg.debugAddr
           ]
           ++ lib.optional cfg.dev "--dev"
           ++ lib.optional (cfg.vault != "") "--vault=${cfg.vault}"
